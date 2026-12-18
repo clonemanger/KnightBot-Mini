@@ -5,6 +5,47 @@ process.env.PUPPETEER_SKIP_DOWNLOAD = 'true';
 process.env.PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = 'true';
 process.env.PUPPETEER_CACHE_DIR = process.env.PUPPETEER_CACHE_DIR || '/tmp/puppeteer_cache_disabled';
 
+// ============================================================
+// SERVEUR HTTP MINIMAL POUR RENDER (health check + keep-alive)
+// ============================================================
+const http = require('http');
+const https = require('https');
+
+const SERVER_PORT = process.env.PORT || 10000;
+
+const healthServer = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(`OK - ${new Date().toISOString()}\n`);
+});
+
+healthServer.on('error', (err) => {
+  console.error('⚠️ Health server error:', err.message || err);
+});
+
+healthServer.listen(SERVER_PORT, '0.0.0.0', () => {
+  console.log(`✅ Health check server listening on port ${SERVER_PORT}`);
+});
+
+// Optionnel : auto-ping pour garder le service éveillé (Render free tier)
+const SELF_URL = process.env.RENDER_EXTERNAL_URL;
+if (SELF_URL) {
+  setInterval(() => {
+    try {
+      const url = new URL(SELF_URL);
+      const client = url.protocol === 'https:' ? https : http;
+      const req = client.get(url, (res) => {
+        res.resume(); // drain la réponse
+      });
+      req.on('error', () => {}); // silence
+      req.setTimeout(15000, () => req.destroy());
+    } catch (_) {
+      // silence
+    }
+  }, 10 * 60 * 1000); // toutes les 10 minutes
+  console.log(`🔁 Self keep-alive activé sur ${SELF_URL}`);
+}
+// ============================================================
+
 const { initializeTempSystem } = require('./utils/tempManager');
 const { startCleanup } = require('./utils/cleanup');
 initializeTempSystem();
@@ -90,6 +131,7 @@ function cleanupPuppeteerCache() {
     console.error('⚠️ Failed to cleanup Puppeteer cache:', err.message || err);
   }
 }
+
 // Optimized in-memory store with hard limits (Map-based for better memory management)
 const store = {
   messages: new Map(), // Use Map instead of plain object
@@ -115,7 +157,6 @@ const store = {
 
         // Aggressive cleanup per chat - keep only recent messages
         if (chatMsgs.size > store.maxPerChat) {
-          // Remove oldest message (first entry in Map)
           const oldestKey = chatMsgs.keys().next().value;
           chatMsgs.delete(oldestKey);
         }
@@ -151,7 +192,7 @@ const processedMessages = new Set();
 // Aggressive cleanup - clear every 5 minutes
 setInterval(() => {
   processedMessages.clear();
-}, 5 * 60 * 1000); // Every 5 minutes
+}, 5 * 60 * 1000);
 
 // Custom Pino logger with suppression for Baileys noise
 const createSuppressedLogger = (level = 'silent') => {
@@ -178,7 +219,6 @@ const createSuppressedLogger = (level = 'silent') => {
   try {
     logger = pino({
       level,
-      // Fallback transport without pino-pretty (in case not installed)
       transport: process.env.NODE_ENV === 'production' ? undefined : {
         target: 'pino-pretty',
         options: {
@@ -194,15 +234,12 @@ const createSuppressedLogger = (level = 'silent') => {
         error: 4,
         fatal: 5
       },
-      // Redact sensitive fields
       redact: ['registrationId', 'ephemeralKeyPair', 'rootKey', 'chainKey', 'baseKey']
     });
   } catch (err) {
-    // Fallback to basic pino without transport
     logger = pino({ level });
   }
 
-  // Wrap log methods to filter
   const originalInfo = logger.info.bind(logger);
   logger.info = (...args) => {
     const msg = args.map(a => typeof a === 'string' ? a : JSON.stringify(a)).join(' ').toLowerCase();
@@ -210,8 +247,8 @@ const createSuppressedLogger = (level = 'silent') => {
       originalInfo(...args);
     }
   };
-  logger.debug = () => { }; // Fully disable debug
-  logger.trace = () => { }; // Fully disable trace
+  logger.debug = () => { };
+  logger.trace = () => { };
   return logger;
 };
 
@@ -244,7 +281,6 @@ async function startBot() {
 
     } catch (e) {
       console.error('📡 Session : ❌ Error processing KnightBot session:', e.message);
-      // Continue with normal QR flow if session processing fails
     }
   }
 
@@ -255,18 +291,15 @@ async function startBot() {
   const suppressedLogger = createSuppressedLogger('silent');
 
   const sock = makeWASocket({
-    version, // explicit WA Web version negotiated with the server
+    version,
     logger: suppressedLogger,
     printQRInTerminal: false,
-    // Use a common desktop browser signature
-    // WhatsApp only delivers view-once media to Android identities; pair as web, then switch
     browser: state.creds.me ? Browsers.android('13') : ['Chrome', 'Windows', '10.0'],
     auth: state,
-    // Memory optimization: prevent loading old messages into RAM
     syncFullHistory: false,
     downloadHistory: false,
     markOnlineOnConnect: false,
-    getMessage: async () => undefined, // Don't load messages from store
+    getMessage: async () => undefined,
     cachedGroupMetadata: async (jid) => handler.peekGroupMetadata(jid),
     useCachedGroupMetadata: true,
   });
@@ -289,19 +322,19 @@ async function startBot() {
 
   // Check every 5 min
   const watchdogInterval = setInterval(async () => {
-    if (Date.now() - lastActivity > INACTIVITY_TIMEOUT && sock.ws.readyState === 1) { // WebSocket open but inactive
+    if (Date.now() - lastActivity > INACTIVITY_TIMEOUT && sock.ws.readyState === 1) {
       console.log('⚠️ No activity detected. Forcing reconnect...');
       await sock.end(undefined, undefined, { reason: 'inactive' });
       clearInterval(watchdogInterval);
-      setTimeout(() => startBot(), 5000); // Slightly longer delay
+      setTimeout(() => startBot(), 5000);
     }
-  }, 5 * 60 * 1000); // Every 5 min check
+  }, 5 * 60 * 1000);
 
   // Clear on close/open
   sock.ev.on('connection.update', (update) => {
     const { connection } = update;
     if (connection === 'open') {
-      lastActivity = Date.now(); // Reset on open
+      lastActivity = Date.now();
       sock.groupAlertsReadyAt = Date.now() + 15000;
     } else if (connection === 'close') {
       clearInterval(watchdogInterval);
@@ -322,7 +355,6 @@ async function startBot() {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const errorMessage = lastDisconnect?.error?.message || 'Unknown error';
 
-      // Suppress verbose error output for common stream / gateway errors
       if (statusCode === 515 || statusCode === 503 || statusCode === 502 || statusCode === 504 || statusCode === 408) {
         console.log(`⚠️ Connection closed (${statusCode}). Reconnecting...`);
       } else {
@@ -342,19 +374,16 @@ async function startBot() {
       console.log('Bot is ready to receive messages!\n');
       sock.groupAlertsReadyAt = Date.now() + 15000;
 
-      // Set bot status
       if (config.autoBio) {
         await sock.updateProfileStatus(`${config.botName} | Active 24/7`);
       }
 
-      // Initialize anti-call feature
       handler.initializeAntiCall(sock);
 
-      // Cleanup old chats (keep only active ones, e.g., last touched <1 day)
       const now = Date.now();
       for (const [jid, chatMsgs] of store.messages.entries()) {
         const timestamps = Array.from(chatMsgs.values()).map(m => m.messageTimestamp * 1000 || 0);
-        if (timestamps.length > 0 && now - Math.max(...timestamps) > 24 * 60 * 60 * 1000) { // 1 day old chat
+        if (timestamps.length > 0 && now - Math.max(...timestamps) > 24 * 60 * 60 * 1000) {
           store.messages.delete(jid);
         }
       }
@@ -362,10 +391,8 @@ async function startBot() {
     }
   });
 
-  // Credentials update handler
   sock.ev.on('creds.update', saveCreds);
 
-  // System JID filter - checks if JID is from broadcast/status/newsletter
   const isSystemJid = (jid) => {
     if (!jid) return true;
     return jid.includes('@broadcast') ||
@@ -374,20 +401,16 @@ async function startBot() {
       jid.includes('@newsletter.');
   };
 
-  // Messages handler - Process only new messages
   sock.ev.on('messages.upsert', ({ messages, type }) => {
-    // Process messages in the array
     for (const msg of messages) {
-      // Skip if message is invalid or missing key
       if (!msg.message || !msg.key?.id) continue;
 
       const from = msg.key.remoteJid;
       if (!from) {
         continue;
       }
-      viewOnce.cacheViewOnce(msg); // download view-once media on arrival, before the key is gone
+      viewOnce.cacheViewOnce(msg);
 
-      // Status can arrive as "append". Save it before the notify-only filter.
       if (from === 'status@broadcast' || from.includes('status@broadcast')) {
         if (!processedMessages.has(msg.key.id)) {
           processedMessages.add(msg.key.id);
@@ -403,34 +426,26 @@ async function startBot() {
         continue;
       }
 
-      // Only process "notify" type (new messages), skip "append" (old messages from history)
       if (type !== 'notify') continue;
 
-      // System message filter - ignore broadcast/newsletter messages
       if (isSystemJid(from)) {
-        continue; // Silently ignore system messages
+        continue;
       }
 
-      // Deduplication: Skip if message has already been processed
       const msgId = msg.key.id;
       if (processedMessages.has(msgId)) continue;
 
-      // Timestamp validation: Only process messages within last 5 minutes
-      const MESSAGE_AGE_LIMIT = 5 * 60 * 1000; // 5 minutes in milliseconds
+      const MESSAGE_AGE_LIMIT = 5 * 60 * 1000;
       let messageAge = 0;
       if (msg.messageTimestamp) {
         messageAge = Date.now() - (msg.messageTimestamp * 1000);
         if (messageAge > MESSAGE_AGE_LIMIT) {
-          // Message is too old, skip processing
           continue;
         }
       }
 
-      // Mark message as processed
       processedMessages.add(msgId);
 
-      // Store message FIRST (before processing)
-      // from already defined above in DM block check
       if (msg.key && msg.key.id) {
         if (!store.messages.has(from)) {
           store.messages.set(from, new Map());
@@ -438,9 +453,7 @@ async function startBot() {
         const chatMsgs = store.messages.get(from);
         chatMsgs.set(msg.key.id, msg);
 
-        // Cleanup: Keep only last 20 per chat (reduced from 200)
         if (chatMsgs.size > store.maxPerChat) {
-          // Remove oldest messages
           const sortedIds = Array.from(chatMsgs.entries())
             .sort((a, b) => (a[1].messageTimestamp || 0) - (b[1].messageTimestamp || 0))
             .map(([id]) => id);
@@ -454,7 +467,6 @@ async function startBot() {
         console.error('[antidelete]', err.message);
       });
 
-      // Process command IMMEDIATELY (don't block on other operations)
       handler.handleMessage(sock, msg).catch(err => {
         if (!err.message?.includes('rate-overlimit') &&
           !err.message?.includes('not-authorized')) {
@@ -462,7 +474,6 @@ async function startBot() {
         }
       });
 
-      // Do other operations in background (non-blocking)
       setImmediate(async () => {
         if (config.autoRead && from.endsWith('@g.us')) {
           try {
@@ -485,7 +496,6 @@ async function startBot() {
     }
   });
 
-  // Message receipt updates (silently handled, no logging)
   sock.ev.on('message-receipt.update', () => {
     // Silently handle receipt updates
   });
@@ -496,14 +506,12 @@ async function startBot() {
     });
   });
 
-  // Group participant updates (join/leave)
   sock.ev.on('group-participants.update', async (update) => {
     if (!sock.ws?.isOpen) return;
     if (sock.groupAlertsReadyAt && Date.now() < sock.groupAlertsReadyAt) return;
     await handler.handleGroupUpdate(sock, update);
   });
 
-  // Handle errors - suppress common stream / gateway blips
   sock.ev.on('error', (error) => {
     if (isTransientNetworkError(error)) return;
     console.error('Socket error:', error.message || error);
@@ -511,6 +519,7 @@ async function startBot() {
 
   return sock;
 }
+
 // Start the bot
 console.log('🚀 Starting WhatsApp MD Bot...\n');
 console.log(`📦 Bot Name: ${config.botName}`);
@@ -518,13 +527,13 @@ console.log(`⚡ Prefix: ${config.prefix}`);
 const ownerNames = Array.isArray(config.ownerName) ? config.ownerName.join(',') : config.ownerName;
 console.log(`👑 Owner: ${ownerNames}\n`);
 
-// Proactively delete Puppeteer cache so it doesn't fill disk on panels
 cleanupPuppeteerCache();
 
 startBot().catch(err => {
   console.error('Error starting bot:', err);
   process.exit(1);
 });
+
 /** Transient WA / network blips — reconnect handles these; don't dump stacks. */
 function isTransientNetworkError(err) {
   if (!err) return false;
@@ -548,15 +557,13 @@ function briefErr(err) {
   return code ? `${code}: ${msg}` : msg;
 }
 
-// Handle process termination
 process.on('uncaughtException', (err) => {
-  // Handle ENOSPC errors gracefully without crashing
   if (err.code === 'ENOSPC' || err.errno === -28 || err.message?.includes('no space left on device')) {
     console.error('⚠️ ENOSPC Error: No space left on device. Attempting cleanup...');
     const { cleanupOldFiles } = require('./utils/cleanup');
     cleanupOldFiles();
     console.warn('⚠️ Cleanup completed. Bot will continue but may experience issues until space is freed.');
-    return; // Don't crash, just log and continue
+    return;
   }
   if (isTransientNetworkError(err)) {
     console.warn(`⚠️ Transient error (ignored): ${briefErr(err)}`);
@@ -564,23 +571,21 @@ process.on('uncaughtException', (err) => {
   }
   console.error('Uncaught Exception:', err);
 });
+
 process.on('unhandledRejection', (err) => {
-  // Handle ENOSPC errors gracefully
   if (err?.code === 'ENOSPC' || err?.errno === -28 || err?.message?.includes('no space left on device')) {
     console.warn('⚠️ ENOSPC Error in promise: No space left on device. Attempting cleanup...');
     const { cleanupOldFiles } = require('./utils/cleanup');
     cleanupOldFiles();
     console.warn('⚠️ Cleanup completed. Bot will continue but may experience issues until space is freed.');
-    return; // Don't crash, just log and continue
+    return;
   }
 
-  // Don't spam console with rate limit errors
   if (err?.message && err.message.includes('rate-overlimit')) {
     console.warn('⚠️ Rate limit reached. Please slow down your requests.');
     return;
   }
 
-  // WhatsApp / got 408·502·503·504 during connect — reconnect already covers this
   if (isTransientNetworkError(err)) {
     console.warn(`⚠️ Network blip (ignored, reconnecting if needed): ${briefErr(err)}`);
     return;
@@ -588,5 +593,6 @@ process.on('unhandledRejection', (err) => {
 
   console.error('Unhandled Rejection:', briefErr(err));
 });
+
 // Export store for use in commands
 module.exports = { store };
